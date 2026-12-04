@@ -1,0 +1,43 @@
+{
+  "no_cycles": true,
+  "forbid_imports": [
+    {
+      "from_glob": "**/*.go",
+      "forbid_import_glob": "C",
+      "reason": "subswapper ships pure-Go cross-platform binaries; CI cross-builds GOOS=windows and the install path assumes CGO is not required",
+      "fix": "use a pure-Go package or golang.org/x/sys instead of cgo"
+    }
+  ],
+  "max_file_lines": [
+    {
+      "glob": "**/*.go",
+      "exclude_globs": ["**/*_test.go"],
+      "max_lines": 1200,
+      "fix": "split cohesive responsibilities into separate files in the same package"
+    },
+    {
+      "glob": "paseo-plugin/**/*.ts",
+      "exclude_globs": ["**/*.test.ts"],
+      "max_lines": 1200,
+      "fix": "split cohesive responsibilities into separate modules"
+    },
+    {
+      "glob": "paseo-plugin/**/*.tsx",
+      "exclude_globs": ["**/*.test.tsx"],
+      "max_lines": 1200,
+      "fix": "split cohesive responsibilities into separate modules"
+    },
+    {
+      "glob": "plugins/opencode/**/*.ts",
+      "exclude_globs": ["**/*.test.ts"],
+      "max_lines": 1200,
+      "fix": "split cohesive responsibilities into separate modules"
+    },
+    {
+      "glob": "plugins/opencode/**/*.mjs",
+      "exclude_globs": ["**/*.test.mjs"],
+      "max_lines": 1200,
+      "fix": "split cohesive responsibilities into separate modules"
+    }
+  ]
+}
