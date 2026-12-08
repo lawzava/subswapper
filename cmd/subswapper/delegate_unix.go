@@ -43,11 +43,11 @@ func executeDelegate(cmd *exec.Cmd, timeout time.Duration) error {
 		return nil
 	case <-timer.C:
 		kill()
-		<-done
+		<-done //nolint:errcheck // Wait for the killed child to exit; its error is expected.
 		return &processFailure{124, "delegate timed out"}
 	case received := <-signals:
 		kill()
-		<-done
+		<-done //nolint:errcheck // Wait for the killed child to exit; its error is expected.
 		return &processFailure{128 + int(received.(syscall.Signal)), "delegate cancelled"}
 	}
 }

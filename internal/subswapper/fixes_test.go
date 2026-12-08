@@ -116,7 +116,7 @@ func TestStatusProbeDoesNotHoldStateLock(t *testing.T) {
 	lock, err := AcquireStateLock(ctx, cfg)
 	if err != nil {
 		_ = os.WriteFile(release, nil, 0o600)
-		<-statusDone
+		<-statusDone //nolint:errcheck // The test already fails on the lock error.
 		t.Fatalf("state lock remained held during provider probe: %v", err)
 	}
 	lock.Release()

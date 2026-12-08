@@ -114,7 +114,7 @@ func serveProxy(ctx context.Context, handler http.Handler, addresses ...string) 
 		err = <-served
 	}
 	for range len(listeners) - 1 {
-		<-served
+		<-served //nolint:errcheck // Only the first listener error is reported.
 	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
