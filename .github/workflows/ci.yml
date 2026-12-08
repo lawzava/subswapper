@@ -24,7 +24,7 @@ jobs:
         if: runner.os == 'Linux'
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.12.2
+          version: v2.15.0
           install-only: true
       - name: install govulncheck
         if: runner.os == 'Linux'
