@@ -911,6 +911,28 @@ test("failed peer verifications release their slots to queued requests", { skip:
   await assertFourFreeSlots(hold, queue, baseURL);
 });
 
+test("a throwing peer-queue observer cannot strand a slot or a waiter", { skip: platform() !== "linux", timeout: 15000 }, async t => {
+  const f = await fixture(t, (_, response) => { response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
+  const { provider } = await harness(t, { config: f.config });
+  const baseURL = provider.settings.baseURL;
+  const hold = holdPeerReads(t);
+  const queue = observePeerQueue(t);
+  const record = bridgeModule.peerQueueTesting.observe;
+  bridgeModule.peerQueueTesting.observe = event => { record(event); throw new Error("observer failure"); };
+  const pending = Array.from({ length: 4 }, () => statelessStatus(baseURL));
+  await hold.until(4);
+  const queued = await rawStateless(t, baseURL);
+  try {
+    await queue.until({ type: "enqueue", port: queued.port });
+    hold.releaseOne();
+    assert.equal((await queue.until({ type: "grant" })).port, queued.port);
+  } finally { hold.release(); await Promise.allSettled([...pending, queued.result]); }
+  assert.equal((await queued.result).status, 200, "an observer failure must not affect admission");
+  assert.deepEqual((await Promise.all(pending)).map(result => result.status), [200, 200, 200, 200]);
+  bridgeModule.peerQueueTesting.observe = record;
+  await assertFourFreeSlots(hold, queue, baseURL);
+});
+
 test("a socket destroyed during peer verification never reaches the upstream", { skip: platform() !== "linux", timeout: 10000 }, async t => {
   let upstreamCalls = 0;
   const f = await fixture(t, (_, response) => { upstreamCalls++; response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });

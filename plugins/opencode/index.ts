@@ -278,8 +278,12 @@ async function bridge(route: Awaited<ReturnType<typeof discover>>) {
   const peerWaiters: PeerWaiter[] = [];
   // Requests on one unverified socket that await its shared verification.
   const pendingPeerRequests = new WeakMap<Socket, number>();
-  const observe = (type: PeerQueueEvent["type"], socket: Socket) =>
-    peerQueueTesting.observe?.({ type, port: socket.remotePort, waiters: peerWaiters.length, inFlight: peerVerifications });
+  // A throwing test observer must never affect admission or slot accounting.
+  const observe = (type: PeerQueueEvent["type"], socket: Socket) => {
+    try {
+      peerQueueTesting.observe?.({ type, port: socket.remotePort, waiters: peerWaiters.length, inFlight: peerVerifications });
+    } catch { /* ignored */ }
+  };
   const releasePeerSlot = () => {
     // A waiter can pass its deadline before its timer fires. Never hand it a slot.
     for (let next = peerWaiters.shift(); next; next = peerWaiters.shift()) {
