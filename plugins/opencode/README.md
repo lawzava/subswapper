@@ -127,9 +127,10 @@ loading a plugin into a connecting client does not change the server's route.
   same-user process that can ptrace OpenCode or read its memory. Other loaded
   plugins remain inside this trust boundary.
   In-flight checks share work per socket. At most four sockets are verified at
-  once; excess requests get 401 without queuing. Checks limit each TCP table to
-  4 MiB and scan at most 65536 descriptors, with one retry for missing
-  ownership. If OpenCode's HTTP client routes `127.0.0.1` through an environment
+  once; up to 64 more wait in order for a free slot. A request that finds the
+  queue full or waits over 30 seconds gets 503 with `x-should-retry: true`.
+  Checks limit each TCP table to 4 MiB and scan at most 65536 descriptors,
+  with one retry for missing ownership. If OpenCode's HTTP client routes `127.0.0.1` through an environment
   proxy, stateless calls fail with 401. Exempt loopback with `NO_PROXY`.
   WebSocket upgrades always require the capability.
   The bridge strips its capability header before forwarding and streams

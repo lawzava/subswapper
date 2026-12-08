@@ -7,7 +7,7 @@ import fsPromises from "node:fs/promises";
 import { Agent, createServer, globalAgent, request as httpRequest } from "node:http";
 import { connect, Socket } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as sleep } from "node:timers/promises";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -98,21 +98,66 @@ async function nativeDispatch(request) {
   }).pipe(Effect.provide(FetchHttpClient.layer))));
 }
 
+// Each peer scan starts by reading /proc/self/net/tcp. Hold every scan there
+// until released; `fail` makes the next N held scans throw instead.
 function holdPeerReads(t) {
-  const gate = Promise.withResolvers();
   const events = new EventEmitter();
-  let scans = 0;
+  const held = [];
+  let scans = 0, open = false, failures = 0;
   const originalOpen = fsPromises.open, originalRead = fsPromises.readFile;
-  const wait = async path => { if (path === "/proc/self/net/tcp") { scans++; events.emit("scan"); await gate.promise; } };
+  const wait = async path => {
+    if (path !== "/proc/self/net/tcp") return;
+    scans++;
+    const fails = failures > 0 && failures--;
+    events.emit("scan");
+    if (!open) await new Promise(resolve => held.push(resolve));
+    if (fails) throw Object.assign(new Error("synthetic peer read failure"), { code: "EIO" });
+  };
   const openMock = t.mock.method(fsPromises, "open", async (...args) => { await wait(args[0]); return originalOpen(...args); });
   const readMock = t.mock.method(fsPromises, "readFile", async (...args) => { await wait(args[0]); return originalRead(...args); });
   syncBuiltinESMExports();
-  t.after(() => { gate.resolve(); openMock.mock.restore(); readMock.mock.restore(); syncBuiltinESMExports(); });
+  const release = () => { open = true; for (const resolve of held.splice(0)) resolve(); };
+  t.after(() => { release(); openMock.mock.restore(); readMock.mock.restore(); syncBuiltinESMExports(); });
   return {
     get scans() { return scans; },
-    release: gate.resolve,
+    get held() { return held.length; },
+    release,
+    releaseOne() { held.shift()?.(); },
+    hold() { open = false; },
+    fail(count) { failures = count; },
     until(count) { return new Promise(resolve => { if (scans >= count) resolve(); else events.on("scan", () => { if (scans >= count) resolve(); }); }); },
   };
+}
+function overridePeerQueue(t, limits) {
+  const saved = { ...bridgeModule.peerQueueLimits };
+  Object.assign(bridgeModule.peerQueueLimits, limits);
+  t.after(() => Object.assign(bridgeModule.peerQueueLimits, saved));
+}
+// One fresh TCP connection per call, so every request needs its own peer scan.
+function statelessStatus(baseURL, path = "/decisions") {
+  return new Promise((resolve, reject) => {
+    const connection = httpRequest(baseURL + path, { method: "POST", agent: false, headers: { "content-type": "application/json" } }, response => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", chunk => { body += chunk; });
+      response.once("end", () => resolve({ status: response.statusCode, retry: response.headers["x-should-retry"] ?? null, body }));
+      response.once("error", reject);
+    });
+    connection.once("error", reject);
+    connection.end("{}");
+  });
+}
+// With scans held, exactly four fresh sockets start a scan and a fifth waits.
+// Proves no slot leaked and none was released twice.
+async function assertFourFreeSlots(hold, baseURL) {
+  hold.hold();
+  const start = hold.scans;
+  const probes = Array.from({ length: 5 }, () => statelessStatus(baseURL));
+  await hold.until(start + 4);
+  await sleep(100);
+  assert.equal(hold.scans, start + 4, "exactly four verification slots must be free");
+  hold.release();
+  assert.deepEqual((await Promise.all(probes)).map(result => result.status), [200, 200, 200, 200, 200]);
 }
 
 test("inherited Subswapper environment cannot enter synthetic fixtures", () => {
@@ -573,27 +618,124 @@ test("pipelined stateless requests share one in-flight peer scan", { skip: platf
   assert.equal(((await received).match(/HTTP\/1\.1 200/g) ?? []).length, 2);
 });
 
-test("stateless peer scans cap concurrency and reject excess sockets without queuing", { skip: platform() !== "linux", timeout: 10000 }, async t => {
+test("six concurrent stateless requests queue for four peer-scan slots and all succeed", { skip: platform() !== "linux", timeout: 15000 }, async t => {
   const f = await fixture(t, (_, response) => { response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
   const { hooks, provider } = await harness(t, { config: f.config });
+  const baseURL = provider.settings.baseURL;
   const hold = holdPeerReads(t);
-  const dispatch = async () => {
-    const response = await fetch(provider.settings.baseURL + "/decisions", { method: "POST", body: "{}" });
-    await response.text();
-    return response.status;
-  };
-  const pending = Array.from({ length: 4 }, dispatch);
-  await hold.until(4);
-  const excess = dispatch();
+  const pending = ["/images/generations", "/images/edits", "/decisions", "/images/generations", "/images/generations", "/decisions"].map(path => statelessStatus(baseURL, path));
   try {
-    assert.equal(await Promise.race([excess, hold.until(5).then(() => -1)]), 401, "excess sockets must be rejected before starting another scan");
-    assert.equal(hold.scans, 4);
-    const event = { request: request(provider.settings.baseURL + "/responses") };
+    await hold.until(4);
+    await sleep(100);
+    assert.equal(hold.scans, 4, "at most four verifications may run at once");
+    const event = { request: request(baseURL + "/responses") };
     await hooks.get("http.request")(event);
     assert.equal((await nativeDispatch(event.request)).status, 200, "capability admission must not wait on saturated peer verification");
-  } finally { hold.release(); await Promise.allSettled([...pending, excess]); }
-  assert.deepEqual(await Promise.all(pending), [200, 200, 200, 200]);
-  assert.equal(await dispatch(), 200, "completed verifications must release their concurrency slots");
+    hold.releaseOne();
+    await hold.until(5);
+    await sleep(100);
+    assert.equal(hold.scans, 5, "one finished verification admits exactly one waiter");
+  } finally { hold.release(); await Promise.allSettled(pending); }
+  // /images/edits has no multipart body here, so the fixture upstream answers it as JSON.
+  assert.deepEqual((await Promise.all(pending)).map(result => result.status), [200, 200, 200, 200, 200, 200]);
+  assert.equal(hold.scans, 6);
+  await assertFourFreeSlots(hold, baseURL);
+});
+
+test("a full peer-verification queue replies 503 busy with a retry hint", { skip: platform() !== "linux", timeout: 15000 }, async t => {
+  let upstreamCalls = 0;
+  const f = await fixture(t, (_, response) => { upstreamCalls++; response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
+  const { provider } = await harness(t, { config: f.config });
+  const baseURL = provider.settings.baseURL;
+  overridePeerQueue(t, { waiters: 1 });
+  const hold = holdPeerReads(t);
+  const pending = Array.from({ length: 4 }, () => statelessStatus(baseURL));
+  await hold.until(4);
+  const queued = [statelessStatus(baseURL), statelessStatus(baseURL)];
+  let rejected;
+  try {
+    rejected = await Promise.race(queued);
+    assert.equal(hold.scans, 4, "overflow must not start another scan");
+  } finally { hold.release(); await Promise.allSettled([...pending, ...queued]); }
+  assert.deepEqual(rejected, { status: 503, retry: "true", body: "Subswapper: bridge peer verification busy; retry" });
+  assert.deepEqual((await Promise.all(queued)).map(result => result.status).sort(), [200, 503]);
+  assert.deepEqual((await Promise.all(pending)).map(result => result.status), [200, 200, 200, 200]);
+  assert.equal(upstreamCalls, 5, "the busy reply must never reach the upstream");
+  await assertFourFreeSlots(hold, baseURL);
+});
+
+test("a peer-verification wait timeout replies 503 busy and frees its queue entry", { skip: platform() !== "linux", timeout: 15000 }, async t => {
+  const f = await fixture(t, (_, response) => { response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
+  const { provider } = await harness(t, { config: f.config });
+  const baseURL = provider.settings.baseURL;
+  overridePeerQueue(t, { waiters: 1, waitMs: 100 });
+  const hold = holdPeerReads(t);
+  const pending = Array.from({ length: 4 }, () => statelessStatus(baseURL));
+  await hold.until(4);
+  let first, second;
+  try {
+    first = await statelessStatus(baseURL);
+    // A timed-out waiter must leave the queue, or this one would overflow at once.
+    const started = Date.now();
+    second = await statelessStatus(baseURL);
+    assert.equal(Date.now() - started >= 90, true, "the queue entry of a timed-out waiter must be freed");
+    assert.equal(hold.scans, 4);
+  } finally { hold.release(); await Promise.allSettled(pending); }
+  for (const result of [first, second]) assert.deepEqual(result, { status: 503, retry: "true", body: "Subswapper: bridge peer verification busy; retry" });
+  assert.deepEqual((await Promise.all(pending)).map(result => result.status), [200, 200, 200, 200]);
+  // The override above restores the defaults after the test.
+  bridgeModule.peerQueueLimits.waitMs = 30000;
+  await assertFourFreeSlots(hold, baseURL);
+});
+
+test("a socket closed while queued for peer verification neither steals nor leaks a slot", { skip: platform() !== "linux", timeout: 15000 }, async t => {
+  let upstreamCalls = 0;
+  const f = await fixture(t, (_, response) => { upstreamCalls++; response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
+  const { provider } = await harness(t, { config: f.config });
+  const baseURL = provider.settings.baseURL;
+  overridePeerQueue(t, { waiters: 1 });
+  const hold = holdPeerReads(t);
+  const pending = Array.from({ length: 4 }, () => statelessStatus(baseURL));
+  await hold.until(4);
+  const client = connect(Number(new URL(baseURL).port), "127.0.0.1");
+  t.after(() => client.destroy());
+  await new Promise(resolve => client.once("connect", resolve));
+  client.write("POST /decisions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}");
+  await sleep(100);
+  client.destroy();
+  await sleep(100);
+  // The single queue entry must be free again, and the closed waiter must not
+  // have released a slot it never held: this request waits, it does not scan.
+  const live = statelessStatus(baseURL);
+  try {
+    await sleep(100);
+    assert.equal(hold.scans, 4, "a closed waiter must not free a verification slot");
+    hold.releaseOne();
+    await hold.until(5);
+    await sleep(100);
+    assert.equal(hold.scans, 5, "the freed slot goes to the live waiter");
+  } finally { hold.release(); await Promise.allSettled([...pending, live]); }
+  assert.equal((await live).status, 200, "the live waiter must not see a busy reply");
+  assert.deepEqual((await Promise.all(pending)).map(result => result.status), [200, 200, 200, 200]);
+  assert.equal(upstreamCalls, 5, "the closed request must never reach the upstream");
+  await assertFourFreeSlots(hold, baseURL);
+});
+
+test("failed peer verifications release their slots to queued requests", { skip: platform() !== "linux", timeout: 15000 }, async t => {
+  const f = await fixture(t, (_, response) => { response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
+  const { provider } = await harness(t, { config: f.config });
+  const baseURL = provider.settings.baseURL;
+  const hold = holdPeerReads(t);
+  hold.fail(4);
+  const failing = Array.from({ length: 4 }, () => statelessStatus(baseURL));
+  await hold.until(4);
+  const queued = statelessStatus(baseURL);
+  await sleep(100);
+  assert.equal(hold.scans, 4);
+  hold.release();
+  assert.deepEqual((await Promise.all(failing)).map(result => [result.status, result.body]), Array(4).fill([401, "Subswapper: bridge authentication failed"]), "a failed read is still an authentication failure");
+  assert.equal((await queued).status, 200, "a failed verification must hand its slot to the next waiter");
+  await assertFourFreeSlots(hold, baseURL);
 });
 
 test("a socket destroyed during peer verification never reaches the upstream", { skip: platform() !== "linux", timeout: 10000 }, async t => {
