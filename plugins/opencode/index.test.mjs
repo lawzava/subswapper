@@ -813,6 +813,30 @@ test("a peer-verification wait timeout replies 503 busy and frees its queue entr
   await assertFourFreeSlots(hold, queue, baseURL);
 });
 
+test("a socket that got 503 busy is freshly verified on its next request", { skip: platform() !== "linux", timeout: 15000 }, async t => {
+  const f = await fixture(t, (_, response) => { response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
+  const { provider } = await harness(t, { config: f.config });
+  const baseURL = provider.settings.baseURL;
+  overridePeerQueue(t, { waiters: 1, waitMs: 100 });
+  const hold = holdPeerReads(t);
+  const queue = observePeerQueue(t);
+  const pending = Array.from({ length: 4 }, () => statelessStatus(baseURL));
+  await hold.until(4);
+  const client = await rawClient(t, baseURL);
+  const responses = rawResponses(client);
+  client.write(rawRequest());
+  try {
+    await queue.until({ type: "timeout", port: client.localPort });
+    assert.deepEqual(await responses.until(1), [503]);
+  } finally { hold.release(); await Promise.allSettled(pending); }
+  // The busy reply keeps the socket open but must not mark its peer as owned.
+  const scans = hold.scans;
+  client.write(rawRequest("/decisions", true));
+  await responses.closed;
+  assert.deepEqual(responses.statuses(), [503, 200]);
+  assert.equal(hold.scans, scans + 1, "the next request on a busy socket must run its own peer scan");
+});
+
 test("a release skips a queued waiter whose deadline passed before its timer fired", { skip: platform() !== "linux", timeout: 15000 }, async t => {
   let upstreamCalls = 0;
   const f = await fixture(t, (_, response) => { upstreamCalls++; response.setHeader("content-type", "application/json"); response.end('{"data":[]}'); });
