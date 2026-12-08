@@ -139,7 +139,7 @@ func TestDoctorOpenCodeIsReadOnlyAndChecksPackagePlaceholderHealthReadiness(t *t
 		t.Fatal(err)
 	}
 	beforeRejectedVersion := proxyCalls.Load()
-	check("plugin version 0.2.0 exposes the bridge capability through OpenCode's model catalog; install subswapper-opencode 0.2.1 and restart OpenCode", false)
+	check("plugin version 0.2.0 exposes the bridge capability through OpenCode's model catalog; install subswapper-opencode 0.2.2 and restart OpenCode", false)
 	if proxyCalls.Load() != beforeRejectedVersion {
 		t.Fatal("doctor contacted the proxy after rejecting the exposed plugin version")
 	}
@@ -151,10 +151,15 @@ func TestDoctorOpenCodeIsReadOnlyAndChecksPackagePlaceholderHealthReadiness(t *t
 	}
 	check("plugin version 0.2.1 present", true)
 	check("HTTP/WebSocket bridge, native compaction", true)
+	if err := os.WriteFile(filepath.Join(plugin, "package.json"), []byte(`{"name":"subswapper-opencode","version":"0.2.2","dependencies":{"@opencode/plugin":"2.2.6"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("plugin version 0.2.2 present", true)
+	check("HTTP/WebSocket bridge, native compaction", true)
 	if err := os.Remove(filepath.Join(plugin, "catalog.ts")); err != nil {
 		t.Fatal(err)
 	}
-	check("plugin version", false)
+	check("install subswapper-opencode 0.2.2 with SDK 2.2.6", false)
 	if err := os.WriteFile(filepath.Join(plugin, "catalog.ts"), []byte("export {}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
