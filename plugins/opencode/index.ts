@@ -120,9 +120,13 @@ const peerTableLimit = 4 * 1024 * 1024;
 const peerFDLimit = 65536;
 const peerConcurrencyLimit = 4;
 // Sockets past the scan limit wait FIFO for a slot. Bound the wait so a burst
-// of local clients cannot hold memory or requests open indefinitely. Mutable
-// for tests only.
-export const peerQueueLimits = { waiters: 64, waitMs: 30_000 };
+// of local clients cannot hold memory or requests open indefinitely. perSocket
+// bounds pipelined requests held on one socket awaiting its verification.
+// Mutable for tests only.
+export const peerQueueLimits = { waiters: 64, waitMs: 30_000, perSocket: 8 };
+type PeerQueueEvent = { type: "enqueue" | "grant" | "closed" | "timeout" | "expired" | "overflow" | "socket-busy"; port?: number; waiters: number; inFlight: number };
+// Test-only: a replaceable monotonic clock and a queue state observer.
+export const peerQueueTesting: { now: () => number; observe?: (event: PeerQueueEvent) => void } = { now: () => performance.now() };
 type PeerCheck = "owned" | "denied" | "busy";
 const peerReads = {
   async readFile(path: string): Promise<string> {
@@ -270,29 +274,45 @@ async function bridge(route: Awaited<ReturnType<typeof discover>>) {
   // peerVerifications counts held scan slots. A release hands its slot straight
   // to the oldest waiter, so the count only drops when nobody waits.
   let peerVerifications = 0;
-  const peerWaiters: Array<() => void> = [];
+  type PeerWaiter = { deadline: number; settle: (outcome: "slot" | "busy" | "closed", event: PeerQueueEvent["type"]) => void };
+  const peerWaiters: PeerWaiter[] = [];
+  // Requests on one unverified socket that await its shared verification.
+  const pendingPeerRequests = new WeakMap<Socket, number>();
+  const observe = (type: PeerQueueEvent["type"], socket: Socket) =>
+    peerQueueTesting.observe?.({ type, port: socket.remotePort, waiters: peerWaiters.length, inFlight: peerVerifications });
   const releasePeerSlot = () => {
-    const next = peerWaiters.shift();
-    if (next) next(); else peerVerifications--;
+    // A waiter can pass its deadline before its timer fires. Never hand it a slot.
+    for (let next = peerWaiters.shift(); next; next = peerWaiters.shift()) {
+      if (peerQueueTesting.now() >= next.deadline) { next.settle("busy", "expired"); continue; }
+      next.settle("slot", "grant"); return;
+    }
+    peerVerifications--;
   };
   const acquirePeerSlot = (socket: Socket) => new Promise<"slot" | "busy" | "closed">(resolve => {
     if (socket.destroyed) { resolve("closed"); return; }
     if (peerVerifications < peerConcurrencyLimit) { peerVerifications++; resolve("slot"); return; }
-    if (peerWaiters.length >= peerQueueLimits.waiters) { resolve("busy"); return; }
-    // A waiter leaves the queue exactly once: granted, timed out or closed.
-    const settle = (outcome: "slot" | "busy" | "closed") => {
-      clearTimeout(timer);
-      socket.off("close", closed);
-      const index = peerWaiters.indexOf(grant);
-      if (index >= 0) peerWaiters.splice(index, 1);
-      resolve(outcome);
+    if (peerWaiters.length >= peerQueueLimits.waiters) { observe("overflow", socket); resolve("busy"); return; }
+    // A waiter leaves the queue exactly once: granted, timed out, expired or closed.
+    let settled = false;
+    const waiter: PeerWaiter = {
+      deadline: peerQueueTesting.now() + peerQueueLimits.waitMs,
+      settle(outcome, event) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.off("close", closed);
+        const index = peerWaiters.indexOf(waiter);
+        if (index >= 0) peerWaiters.splice(index, 1);
+        observe(event, socket);
+        resolve(outcome);
+      },
     };
-    const grant = () => settle("slot");
-    const closed = () => settle("closed");
-    const timer = setTimeout(() => settle("busy"), peerQueueLimits.waitMs);
+    const closed = () => waiter.settle("closed", "closed");
+    const timer = setTimeout(() => waiter.settle("busy", "timeout"), peerQueueLimits.waitMs);
     timer.unref();
     socket.once("close", closed);
-    peerWaiters.push(grant);
+    peerWaiters.push(waiter);
+    observe("enqueue", socket);
   });
   const verifyPeer = async (socket: Socket): Promise<PeerCheck> => {
     const slot = await acquirePeerSlot(socket);
@@ -315,14 +335,29 @@ async function bridge(route: Awaited<ReturnType<typeof discover>>) {
         reject(401, "bridge authentication failed"); return;
       }
       if (!ownedPeers.has(request.socket)) {
-        let verification = verifyingPeers.get(request.socket);
-        if (!verification) {
-          // Pipelined requests share one queue entry and one scan per socket.
-          const socket = request.socket;
-          verification = verifyPeer(socket).finally(() => verifyingPeers.delete(socket));
-          verifyingPeers.set(socket, verification);
+        const socket = request.socket;
+        // Node keeps parsing pipelined requests while none has a response, so
+        // bound how many wait on one socket. Immediate replies are buffered in
+        // order, which lets Node's outgoing backpressure pause the socket.
+        const pending = pendingPeerRequests.get(socket) ?? 0;
+        if (pending >= peerQueueLimits.perSocket) {
+          observe("socket-busy", socket);
+          reject(503, "bridge peer verification busy; retry", true); return;
         }
-        const check = await verification;
+        pendingPeerRequests.set(socket, pending + 1);
+        let check: PeerCheck;
+        try {
+          let verification = verifyingPeers.get(socket);
+          if (!verification) {
+            // Pipelined requests share one queue entry and one scan per socket.
+            verification = verifyPeer(socket).finally(() => verifyingPeers.delete(socket));
+            verifyingPeers.set(socket, verification);
+          }
+          check = await verification;
+        } finally {
+          const left = (pendingPeerRequests.get(socket) ?? 1) - 1;
+          if (left > 0) pendingPeerRequests.set(socket, left); else pendingPeerRequests.delete(socket);
+        }
         // The request never reached the upstream, so a retry is safe.
         if (check === "busy") { reject(503, "bridge peer verification busy; retry", true); return; }
         if (check !== "owned") { reject(401, "bridge authentication failed"); return; }

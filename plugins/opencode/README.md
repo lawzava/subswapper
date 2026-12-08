@@ -129,6 +129,8 @@ loading a plugin into a connecting client does not change the server's route.
   In-flight checks share work per socket. At most four sockets are verified at
   once; up to 64 more wait in order for a free slot. A request that finds the
   queue full or waits over 30 seconds gets 503 with `x-should-retry: true`.
+  While a socket waits, at most 8 pipelined requests on it wait for the
+  result; later ones on that socket get the same 503 at once.
   Checks limit each TCP table to 4 MiB and scan at most 65536 descriptors,
   with one retry for missing ownership. If OpenCode's HTTP client routes `127.0.0.1` through an environment
   proxy, stateless calls fail with 401. Exempt loopback with `NO_PROXY`.
