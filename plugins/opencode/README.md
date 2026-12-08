@@ -1,6 +1,6 @@
 # OpenCode built-in OpenAI through Subswapper
 
-Version **0.2.1**, targeting **OpenCode 2.2.6**, with the real
+Version **0.2.2**, targeting **OpenCode 2.2.6**, with the real
 `@opencode/plugin@2.2.6` SDK pinned in `package-lock.json`. Requires Node 24+
 for development and POSIX credential permissions. This is a local server
 plugin, not a published npm package or a new model provider.
@@ -8,7 +8,7 @@ plugin, not a published npm package or a new model provider.
 ## Install and configure
 
 Version 0.2.0 exposed the bridge capability through `GET /api/model` and
-`GET /api/provider`. Install 0.2.1, then restart the OpenCode server. The
+`GET /api/provider`. Install 0.2.2, then restart the OpenCode server. The
 capability is per process and rotates on restart; replacing files alone does
 not revoke the exposed capability.
 
@@ -19,7 +19,7 @@ server. The plugin does not start Subswapper or create credentials.
 
 Copy `index.ts`, `catalog.ts`, `private-group.ts`, `package.json` and `package-lock.json` into a private, immutable
 versioned installation directory, for example
-`~/.local/share/subswapper-opencode/0.2.1/`. Install its runtime dependencies:
+`~/.local/share/subswapper-opencode/0.2.2/`. Install its runtime dependencies:
 
 ```sh
 npm ci --omit=dev --ignore-scripts --no-audit --no-fund
@@ -29,7 +29,7 @@ Run that command in the installed directory. Do not copy credential files.
 From any directory, this **read-only** helper prints a standalone JSON config snippet:
 
 ```sh
-subswapper setup opencode -plugin "$HOME/.local/share/subswapper-opencode/0.2.1" \
+subswapper setup opencode -plugin "$HOME/.local/share/subswapper-opencode/0.2.2" \
   -config "$HOME/.config/subswapper/config.json"
 ```
 
@@ -47,7 +47,7 @@ Do not install it both ways.
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [{
-    "package": "/absolute/path/to/subswapper-opencode/0.2.1",
+    "package": "/absolute/path/to/subswapper-opencode/0.2.2",
     "options": { "config": "/absolute/path/to/subswapper/config.json", "service": "codex" }
   }]
 }
@@ -127,9 +127,12 @@ loading a plugin into a connecting client does not change the server's route.
   same-user process that can ptrace OpenCode or read its memory. Other loaded
   plugins remain inside this trust boundary.
   In-flight checks share work per socket. At most four sockets are verified at
-  once; excess requests get 401 without queuing. Checks limit each TCP table to
-  4 MiB and scan at most 65536 descriptors, with one retry for missing
-  ownership. If OpenCode's HTTP client routes `127.0.0.1` through an environment
+  once; up to 64 more wait in order for a free slot. A request that finds the
+  queue full or waits over 30 seconds gets 503 with `x-should-retry: true`.
+  While a socket waits, at most 8 pipelined requests on it wait for the
+  result; later ones on that socket get the same 503 at once.
+  Checks limit each TCP table to 4 MiB and scan at most 65536 descriptors,
+  with one retry for missing ownership. If OpenCode's HTTP client routes `127.0.0.1` through an environment
   proxy, stateless calls fail with 401. Exempt loopback with `NO_PROXY`.
   WebSocket upgrades always require the capability.
   The bridge strips its capability header before forwarding and streams
@@ -264,11 +267,12 @@ intercepted.
 
 ```sh
 subswapper doctor -config /absolute/path/to/subswapper/config.json \
-  -opencode-plugin /absolute/path/to/subswapper-opencode/0.2.1
+  -opencode-plugin /absolute/path/to/subswapper-opencode/0.2.2
 ```
 
-Doctor accepts plugin versions 0.1.0 and 0.2.1. It rejects 0.2.0 and tells you to
-install 0.2.1 and restart OpenCode.
+Doctor accepts plugin versions 0.1.0, 0.2.1 and 0.2.2. It rejects 0.2.0 and tells
+you to install 0.2.2 and restart OpenCode. Version 0.2.2 queues concurrent bridge
+peer verifications instead of rejecting them with 401; upgrade 0.2.1 installs.
 
 This opt-in mode runs **only** read-only OpenCode checks: package/version and SDK
 manifest pin, config route, safe existing placeholder, authenticated proxy health,
