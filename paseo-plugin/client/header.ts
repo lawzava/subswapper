@@ -1,5 +1,5 @@
 import type { PluginButtonMenuEntry, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
-import { headerLabel } from "../shared/format";
+import { headerLabel, headerTitle } from "../shared/format";
 import { AddAccountPopover } from "./add-account";
 import { statusRpc, switchRpc, type StatusReport } from "../shared/subswapper";
 
@@ -12,42 +12,46 @@ export function startHeaderButtons(client: PluginClientContext, surfaceId: strin
   let report: StatusReport | null = null;
   let stopped = false;
 
-  const menu = (): PluginButtonMenuEntry[] => [
-    {
-      kind: "item",
-      id: "open",
-      title: "Open subscriptions",
-      icon: "Gauge",
-      behavior: { kind: "action", onPress: () => client.openSurface(surfaceId) },
-    },
-    {
-      kind: "item",
-      id: "add-account",
-      title: "Add account…",
-      icon: "UserPlus",
-      behavior: { kind: "popover", Content: AddAccountPopover },
-    },
-    { kind: "separator", id: "switch-divider" },
-    ...(report?.services ?? [])
-      .filter((service) => service.accounts.length > 1)
-      .map(
-        (service): PluginButtonMenuEntry => ({
-          kind: "item",
-          id: `best-${service.name.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`,
-          title: `Switch ${service.name} to the best account`,
-          icon: "Shuffle",
-          behavior: {
-            kind: "action",
-            onPress: async () => {
-              await client.rpc(switchRpc, { service: service.name, account: "auto" });
-              await refresh();
+  const menu = (): PluginButtonMenuEntry[] => {
+    const summary = headerLabel(report);
+    const openTitle = summary === "subswapper" ? "Open subscriptions" : `Open subscriptions (${summary})`;
+    return [
+      {
+        kind: "item",
+        id: "open",
+        title: openTitle,
+        icon: "Gauge",
+        behavior: { kind: "action", onPress: () => client.openSurface(surfaceId) },
+      },
+      {
+        kind: "item",
+        id: "add-account",
+        title: "Add account…",
+        icon: "UserPlus",
+        behavior: { kind: "popover", Content: AddAccountPopover },
+      },
+      { kind: "separator", id: "switch-divider" },
+      ...(report?.services ?? [])
+        .filter((service) => service.accounts.length > 1)
+        .map(
+          (service): PluginButtonMenuEntry => ({
+            kind: "item",
+            id: `best-${service.name.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`,
+            title: `Switch ${service.name} to the best account`,
+            icon: "Shuffle",
+            behavior: {
+              kind: "action",
+              onPress: async () => {
+                await client.rpc(switchRpc, { service: service.name, account: "auto" });
+                await refresh();
+              },
             },
-          },
-        }),
-      ),
-  ];
+          }),
+        ),
+    ];
+  };
 
-  const present = () => ({ label: headerLabel(report), behavior: { kind: "menu" as const, items: menu() } });
+  const present = () => ({ title: headerTitle(report), behavior: { kind: "menu" as const, items: menu() } });
 
   async function refresh(): Promise<void> {
     try {
@@ -81,7 +85,7 @@ export function startHeaderButtons(client: PluginClientContext, surfaceId: strin
         client.addHeaderButton({
           id: "usage",
           workspaceId,
-          button: { title: "Subscription usage", icon: "Gauge", ...present() },
+          button: { icon: "Gauge", ...present() },
         }),
       );
     }
