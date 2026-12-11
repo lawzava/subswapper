@@ -1,6 +1,6 @@
 module github.com/lawzava/subswapper
 
-go 1.26.11
+go 1.27.5
 
 require (
 	github.com/creack/pty v1.1.24
