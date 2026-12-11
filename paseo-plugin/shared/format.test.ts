@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { accountLoad, headerLabel, percent, relativeTime, windowText } from "./format.ts";
+import { accountLoad, headerLabel, headerTitle, percent, relativeTime, windowText } from "./format.ts";
 
 const now = Date.parse("2026-10-03T10:00:00Z");
 
@@ -20,6 +20,16 @@ test("headerLabel summarizes each service's selected account", () => {
   });
   assert.equal(label, "claude 86% · codex 100%");
   assert.equal(headerLabel(null), "subswapper");
+  assert.equal(headerTitle(null), "Subscription usage");
+  assert.equal(
+    headerTitle({
+      generated_at: "2026-10-03T10:00:00Z",
+      services: [
+        { name: "claude", kind: "claude", accounts: [{ name: "b", selected: true, ready: true, score: 86, state: "ready" }] },
+      ],
+    }),
+    "Subscription usage · claude 86%",
+  );
 });
 
 test("accountLoad prefers the score and falls back to the fullest window", () => {

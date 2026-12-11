@@ -60,3 +60,9 @@ export function headerLabel(report: StatusReport | null): string {
     .filter((part): part is string => part !== null);
   return parts.length > 0 ? parts.join(" · ") : "subswapper";
 }
+
+// headerTitle formats the tooltip for an icon-only header button.
+export function headerTitle(report: StatusReport | null): string {
+  const summary = headerLabel(report);
+  return summary === "subswapper" ? "Subscription usage" : `Subscription usage · ${summary}`;
+}
