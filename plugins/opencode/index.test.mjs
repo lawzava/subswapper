@@ -39,13 +39,14 @@ async function server(t, handler) {
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   return `http://127.0.0.1:${server.address().port}`;
 }
-async function fixture(t, handler = (_, response) => response.end("synthetic response")) {
+async function fixture(t, handler = (_, response) => response.end("synthetic response"), inventory) {
   assert.equal(Object.keys(process.env).some(key => key.startsWith("SUBSWAPPER_")), false, "fixture must not inherit Subswapper environment");
   const directory = await mkdtemp(join(tmpdir(), "subswapper-opencode-test-"));
   await chmod(directory, 0o700);
   t.after(() => rm(directory, { recursive: true, force: true }));
   const proxy = await server(t, (r, w) => {
     assert.equal(r.headers["x-subswapper-bridge"] === undefined, true, "upstream must not receive the bridge capability header");
+    if (inventory && r.url === "/backend-api/codex/models?client_version=2.2.6") return inventory(w);
     if (r.url === "/backend-api/codex/models?client_version=2.2.6") { secretEqual(r.headers.authorization, `Bearer ${placeholder.token}`); w.setHeader("content-type", "application/json"); w.end(JSON.stringify({ models: [{ slug: "gpt-synthetic", supported_reasoning_levels: [{ effort: "high" }] }] })); return; }
     handler(r, w);
   });
@@ -58,11 +59,18 @@ async function fixture(t, handler = (_, response) => response.end("synthetic res
   ] }), { mode: 0o600 });
   return { directory, path, config, baseURL: `${proxy}/backend-api/codex`, endpoint: `${proxy}/backend-api/codex/responses` };
 }
-async function harness(t, options, overrides = [], { storageEntries = [], claudeCatalog = [], providerHeaders = {} } = {}) {
+async function harness(t, options, overrides = [], { storageEntries = [], claudeCatalog = [], providerHeaders = {}, probe, onRead } = {}) {
   // Do not start a real Claude installation from any synthetic routing test.
   t.mock.method(childProcess, "spawn", () => {
     const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill() {} });
-    queueMicrotask(() => child.emit("error", new Error("synthetic missing Claude executable")));
+    if (probe) child.stdin.once("data", async chunk => {
+      const models = await probe();
+      if (!models) return child.emit("error", new Error("synthetic runtime failure"));
+      child.stdout.write(JSON.stringify({ type: "control_response", response: {
+        request_id: JSON.parse(chunk).request_id, subtype: "success", response: { models },
+      } }) + "\n");
+    });
+    else queueMicrotask(() => child.emit("error", new Error("synthetic missing Claude executable")));
     return child;
   });
   const hooks = new Map();
@@ -80,7 +88,7 @@ async function harness(t, options, overrides = [], { storageEntries = [], claude
     list() { return models.get("openai") ?? []; },
     remove(id, modelID) { models.set(id, models.get(id).filter(model => model.id !== modelID)); },
     update(id, modelID, callback) { callback(models.get(id).find(model => model.id === modelID)); },
-  }); } }, storage: { async get(key) { return storage.get(key); }, async set(key, value) { storage.set(key, value); } }, session: {
+  }); } }, storage: { async get(key) { onRead?.(key); return storage.get(key); }, async set(key, value) { storage.set(key, value); } }, session: {
     async hook(name, callback, options) { assert.deepEqual(options, { providerID: "openai" }); hooks.set(name, callback); },
   } });
   if (cleanup) t.after(cleanup);
@@ -387,21 +395,190 @@ test("ownSocketPeer supports both byte orders, bounds proc input and retries a m
   }
 });
 
+async function catalogFixture(t) {
+  const extra = { account_id: "private-account", headers: { authorization: "private-header" }, token: placeholder.token };
+  const state = {
+    now: 1800000000000, reads: 0, requests: 0, spawns: 0,
+    backend: { ...extra, models: [{ slug: "gpt-test", display_name: "Test", ...extra, context_window: 123,
+      max_output_tokens: 45, supported_reasoning_levels: [{ effort: "high", ...extra }, { effort: "private-effort" }] },
+      { slug: "hidden-test", visibility: "hidden" }] },
+    runtime: [{ value: "opus", resolvedModel: "claude-opus-synthetic", supportedEffortLevels: ["high"], ...extra }],
+  };
+  t.mock.method(Date, "now", () => state.now);
+  const f = await fixture(t, undefined, async response => {
+    state.requests++;
+    state.started?.();
+    await state.hold;
+    if (!state.backend) response.statusCode = 503;
+    response.end(JSON.stringify(state.backend));
+  });
+  state.setup = async storageEntries => {
+    const result = await harness(t, { config: f.config }, [], {
+      storageEntries,
+      onRead() { state.reads++; state.started?.(); },
+      async probe() { state.spawns++; state.started?.(); await state.hold; return state.runtime; },
+    });
+    return { ...result, ...result.storage.get("catalog-discovery-v1") };
+  };
+  return Object.assign(state, f);
+}
+
+test("catalog cache shares held cold probes but never bridges, then skips probes for memory and storage", { timeout: 10000 }, async t => {
+  const c = await catalogFixture(t);
+  const gate = Promise.withResolvers(), ready = Promise.withResolvers();
+  c.hold = gate.promise;
+  c.started = () => { if (c.requests && c.spawns && c.reads === 4) ready.resolve(); };
+  const pending = Promise.all([c.setup(), c.setup()]);
+  try { await ready.promise; } finally { gate.resolve(); }
+  const [a, b] = await pending;
+  assert.notEqual(a.provider.settings.baseURL, b.provider.settings.baseURL);
+  for (const result of [a, b]) {
+    assert.deepEqual([result.openai.source, result.claude.source], ["backend", "runtime"]);
+    assert.deepEqual(result.openai.wireModelIDs, ["gpt-test"]);
+    assert.equal(result.models.get("claude-agent")[0].id, "opus");
+    const json = JSON.stringify([...result.storage]);
+    for (const value of ["private-account", "private-header", "private-effort", placeholder.token, c.path, c.baseURL, "hidden-test"])
+      assert.equal(json.includes(value), false);
+  }
+  assert.deepEqual([c.requests, c.spawns], [1, 1]);
+  c.now += 299999;
+  const warm = await c.setup();
+  assert.deepEqual([warm.openai.source, warm.claude.source, c.reads], ["memory", "memory", 4]);
+  bridgeModule.resetCatalogCache();
+  const stored = await c.setup(warm.storage);
+  for (const info of [stored.openai, stored.claude]) {
+    assert.equal(info.source, "cache");
+    assert.equal(info.ageMs, 299999);
+    assert.equal(info.fresh, true);
+  }
+  assert.equal(stored.openai.textFallback, false);
+  const model = stored.models.get("openai").find(m => m.id === "gpt-test");
+  assert.deepEqual(model.limit, { input: 123, output: 45, context: 168 });
+  assert.deepEqual(model.variants.map(v => v.id), ["high"]);
+  assert.deepEqual([c.requests, c.spawns], [1, 1]);
+  c.now++;
+  c.backend = { models: [] };
+  c.runtime = [{ value: "new" }];
+  const refreshed = await c.setup(a.storage);
+  assert.deepEqual([c.requests, c.spawns], [2, 2]);
+  assert.deepEqual([refreshed.openai.source, refreshed.claude.source], ["backend", "runtime"]);
+  assert.deepEqual(refreshed.openai.wireModelIDs, []);
+  assert.deepEqual(refreshed.storage.get("openai-models-v1").models, []);
+  c.now += 300000;
+  c.backend = null;
+  const empty = await c.setup();
+  assert.deepEqual([empty.openai.source, empty.openai.textFallback], ["memory", false]);
+});
+
+test("fresh memory is not a fallback when Claude finishes after OpenAI TTL", async t => {
+  const c = await catalogFixture(t);
+  await c.setup();
+  c.now += 299999;
+  const previous = process.env.OPENCODE_CLAUDE_PATH;
+  t.after(() => { if (previous === undefined) delete process.env.OPENCODE_CLAUDE_PATH; else process.env.OPENCODE_CLAUDE_PATH = previous; });
+  process.env.OPENCODE_CLAUDE_PATH = "other-claude";
+  c.started = () => { c.now++; };
+  const crossing = await c.setup();
+  assert.equal(crossing.openai.fresh, false);
+  assert.equal(crossing.openai.textFallback, false);
+  assert.deepEqual([c.requests, c.spawns], [1, 2]);
+});
+
+test("catalog cache falls back on malformed responses and errors without extending either TTL", async t => {
+  const c = await catalogFixture(t);
+  const seed = await c.setup();
+  c.runtime = null;
+  c.backend = { models: "bad" };
+  c.now += 300000;
+  const stale = await c.setup();
+  assert.deepEqual([stale.openai.source, stale.claude.source], ["memory", "memory"]);
+  assert.equal(stale.openai.textFallback, true);
+  c.backend = { models: [null, {}] };
+  assert.equal((await c.setup()).openai.textFallback, true);
+  bridgeModule.resetCatalogCache();
+  c.backend = null;
+  c.now = seed.checkedAt + 86400000;
+  const last = await c.setup(seed.storage);
+  for (const info of [last.openai, last.claude]) {
+    assert.equal(info.source, "cache");
+    assert.equal(info.ageMs, 86400000);
+    assert.equal(info.fresh, false);
+    assert.equal(info.fetchedAt, seed.checkedAt);
+  }
+  assert.equal(last.openai.textFallback, true);
+  assert.deepEqual(last.openai.wireModelIDs, ["gpt-test"]);
+  c.now++;
+  const expired = await c.setup(last.storage);
+  assert.deepEqual([expired.openai.source, expired.claude.source], ["unavailable", "unavailable"]);
+  assert.deepEqual(expired.openai.wireModelIDs, []);
+  assert.equal(expired.openai.textFallback, false);
+  assert.deepEqual([c.requests, c.spawns], [5, 5]);
+});
+
+test("catalog timeouts use stale snapshots and recheck expiry after the probes", { timeout: 5000 }, async t => {
+  const c = await catalogFixture(t);
+  const seed = await c.setup();
+  const timeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) =>
+    ms === 15000 ? timeout(fn, 0) : timeout(fn, ms, ...args));
+  const original = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => ms === 10000 ? AbortSignal.abort() : original(ms));
+  c.hold = new Promise(() => {});
+  c.now += 300000;
+  const stale = await c.setup(seed.storage);
+  assert.deepEqual([stale.openai.textFallback, stale.claude.source], [true, "memory"]);
+  c.now = seed.checkedAt + 86400000;
+  c.started = () => { if (c.spawns === 3) c.now++; };
+  const expired = await c.setup(seed.storage);
+  assert.deepEqual([expired.openai.source, expired.claude.source], ["unavailable", "unavailable"]);
+});
+
+test("catalog cache isolates route, placeholder path and executable and rejects legacy snapshots", async t => {
+  const c = await catalogFixture(t);
+  const other = await fixture(t);
+  const keys = ["SUBSWAPPER_CODEX_PROXY_URL", "SUBSWAPPER_CODEX_PLACEHOLDER", "OPENCODE_CLAUDE_PATH"];
+  const previous = keys.map(key => process.env[key]);
+  t.after(() => keys.forEach((key, i) => { if (previous[i] === undefined) delete process.env[key]; else process.env[key] = previous[i]; }));
+  process.env.OPENCODE_CLAUDE_PATH = "synthetic-first";
+  const seed = await c.setup();
+  c.runtime = null;
+  c.backend = null;
+  process.env.OPENCODE_CLAUDE_PATH = "synthetic-second";
+  const changed = await c.setup(seed.storage);
+  assert.deepEqual([changed.openai.source, changed.claude.source], ["memory", "unavailable"]);
+  process.env.OPENCODE_CLAUDE_PATH = "synthetic-first";
+  process.env.SUBSWAPPER_CODEX_PLACEHOLDER = other.path;
+  const moved = await c.setup(seed.storage);
+  assert.deepEqual([moved.openai.source, moved.claude.source], ["unavailable", "unavailable"]);
+  process.env.SUBSWAPPER_CODEX_PLACEHOLDER = c.path;
+  process.env.SUBSWAPPER_CODEX_PROXY_URL = other.baseURL.split("/backend-api")[0];
+  const routed = await c.setup(seed.storage);
+  assert.deepEqual(routed.openai.wireModelIDs, ["gpt-synthetic"]);
+  assert.equal(routed.claude.source, "unavailable");
+  bridgeModule.resetCatalogCache();
+  delete process.env.SUBSWAPPER_CODEX_PROXY_URL;
+  const legacy = await c.setup([["openai-models-v1", { fetchedAt: c.now, models: [{ slug: "old" }] }],
+    ["claude-models-v1", { fetchedAt: c.now, models: [{ value: "old" }] }]]);
+  assert.deepEqual([legacy.openai.source, legacy.claude.source], ["unavailable", "unavailable"]);
+});
+
 test("Claude cache fallback accepts the 24-hour boundary but rejects stale and future snapshots", async t => {
   const now = 1800000000000;
   const maxAge = 24 * 60 * 60 * 1000;
   const native = [{ ...Model.Info.default("claude-agent", "claude-opus-synthetic"), name: "Native Opus", time: { released: 123 }, limit: { context: 200000, output: 64000 } }];
   for (const [name, age, accepted] of [["fresh", 0, true], ["exactly 24 hours", maxAge, true], ["stale", maxAge + 1, false], ["future", -1, false]]) {
     await t.test(name, async t => {
-      t.mock.method(Date, "now", () => now);
-      const f = await fixture(t);
+      const f = await catalogFixture(t);
+      const seed = await f.setup();
+      bridgeModule.resetCatalogCache();
+      f.now += age;
       const { models, storage, claudeProvider } = await harness(t, { config: f.config }, [], {
         claudeCatalog: native,
-        storageEntries: [["claude-models-v1", { fetchedAt: now - age, models: [{ value: "opus", resolvedModel: "claude-opus-synthetic", supportedEffortLevels: ["high"] }] }]],
+        storageEntries: seed.storage,
       });
       const provenance = storage.get("catalog-discovery-v1").claude;
       assert.equal(provenance.source, accepted ? "cache" : "unavailable");
-      assert.equal(provenance.fetchedAt, accepted ? now - age : 0);
+      assert.equal(provenance.fetchedAt, accepted ? now : 0);
       assert.equal(provenance.ageMs, accepted ? age : 0);
       assert.equal(provenance.maxCacheAgeMs, maxAge);
       if (accepted) {

@@ -10,6 +10,39 @@ const effortNames = new Set(["none", "minimal", "low", "medium", "high", "xhigh"
 const zeroCost = [Schema.decodeUnknownSync(Model.Cost)({ input: 0, output: 0, cache: { read: 0, write: 0 } })];
 type ClaudeModel = Record<string, string | number | string[]>;
 
+function cleanClaude(value: unknown): ClaudeModel[] {
+  const entry = record(value);
+  if (!modelID(entry.value)) return [];
+  const model: ClaudeModel = { value: entry.value };
+  if (modelID(entry.resolvedModel)) model.resolvedModel = entry.resolvedModel;
+  if (typeof entry.displayName === "string") model.displayName = entry.displayName;
+  if (positive(entry.contextWindow)) model.contextWindow = entry.contextWindow;
+  if (Array.isArray(entry.supportedEffortLevels)) model.supportedEffortLevels = entry.supportedEffortLevels.filter((effort): effort is string => typeof effort === "string" && effortNames.has(effort));
+  return [model];
+}
+
+export function catalogRows(provider: "openai" | "claude", rows: unknown) {
+  if (!Array.isArray(rows)) return;
+  if (provider === "claude") {
+    const models = rows.flatMap(cleanClaude);
+    return models.length ? models : undefined;
+  }
+  // An empty (or entirely hidden) backend inventory revokes old text models.
+  if (rows.length && !rows.some(row => modelID(record(row).slug))) return;
+  return rows.flatMap(value => {
+    const entry = record(value);
+    if (!modelID(entry.slug) || entry.visibility === "hide" || entry.visibility === "hidden") return [];
+    const model: Record<string, string | number | { effort: string }[]> = { slug: entry.slug };
+    if (typeof entry.display_name === "string") model.display_name = entry.display_name;
+    for (const key of ["context_window", "max_output_tokens"]) if (positive(entry[key])) model[key] = entry[key];
+    if (Array.isArray(entry.supported_reasoning_levels)) model.supported_reasoning_levels = entry.supported_reasoning_levels.flatMap(level => {
+      const { effort } = record(level);
+      return typeof effort === "string" && effortNames.has(effort) ? [{ effort }] : [];
+    });
+    return [model];
+  });
+}
+
 /** The SDK's supportedModels() reads this initialization response. No user
  * message is sent, and account/login fields are neither returned nor stored. */
 export async function discoverClaude(executable: string): Promise<ClaudeModel[]> {
@@ -51,16 +84,7 @@ export async function discoverClaude(executable: string): Promise<ClaudeModel[]>
           const response = record(message.response);
           if (message.type !== "control_response" || response.request_id !== id) continue;
           const models = record(response.response).models;
-          finish(response.subtype === "success" && Array.isArray(models) ? models.flatMap(value => {
-            const entry = record(value);
-            if (!modelID(entry.value)) return [];
-            const model: ClaudeModel = { value: entry.value };
-            if (modelID(entry.resolvedModel)) model.resolvedModel = entry.resolvedModel;
-            if (typeof entry.displayName === "string") model.displayName = entry.displayName;
-            if (positive(entry.contextWindow)) model.contextWindow = entry.contextWindow;
-            if (Array.isArray(entry.supportedEffortLevels)) model.supportedEffortLevels = entry.supportedEffortLevels.filter((effort): effort is string => typeof effort === "string" && effortNames.has(effort));
-            return [model];
-          }) : []);
+          finish(response.subtype === "success" && Array.isArray(models) ? models.flatMap(cleanClaude) : []);
         } catch { finish(); }
       }
     });

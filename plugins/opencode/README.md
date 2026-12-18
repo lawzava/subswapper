@@ -185,13 +185,13 @@ loading a plugin into a connecting client does not change the server's route.
 
 ## Catalog and request coverage
 
-At plugin load, `GET /models?client_version=2.2.6` goes through the bridge and
+On refresh, `GET /models?client_version=2.2.6` goes through the bridge and
 selected-account proxy. Only returned text model IDs are exposed. OpenCode's
 catalog supplies exact-ID dates and limits; backend context/output limits and
 reasoning efforts take precedence when provided. Unknown dates stay `0`, not a
 guessed release date. Dollar costs are zero and `pro` reasoning modes are removed.
-If discovery fails, text models fail closed instead of falling back to API-key
-inventory. Reload the plugin after changing backend availability.
+The plugin never falls back to API-key inventory. An empty backend list clears
+the cached text models.
 
 All existing OpenAI image catalog entries remain listed, plus `gpt-image-2`,
 `gpt-image-2.5-flare` and `gpt-image-2.5-sunburst`. The text inventory does not
@@ -204,8 +204,15 @@ The plugin sends only the CLI's SDK `initialize` control request, never a user
 prompt. Hooks, tools, MCP configuration and session persistence are disabled for
 this bounded discovery process. It retains only model metadata, not account or
 login fields. Discovery times out after 15 seconds and limits stdout to 1 MiB.
-The last successful metadata snapshot is the fallback when discovery fails, for
-at most 24 hours. Older or future-dated snapshots are ignored.
+For both providers, setup checks memory first, then plugin storage. Locations
+on the same route share one refresh per provider once the snapshot reaches
+five minutes. Claude also has to use the same executable. If discovery fails,
+setup can reuse the last snapshot for up to 24 hours from the original fetch.
+Setup ignores older, future-dated and unkeyed snapshots, including Claude
+snapshots from earlier releases. Reloading after an account switch can reuse
+the previous account's model list because the cache follows the route.
+If the location running the shared OpenAI request closes its bridge during
+setup, the other locations use the same fallback as for a timeout.
 
 Aliases keep their IDs and request values, but show the resolved version in
 their visible names. Exact version IDs are also exposed and passed unchanged to
@@ -217,14 +224,14 @@ OpenCode OAuth/external credential.
 
 Secret-free plugin storage records provide discovery provenance:
 
-- `catalog-discovery-v1`: `checkedAt` (epoch milliseconds), `openai.source`
-  (`backend` or `unavailable`), `openai.wireModelIDs`, `openai.textFallback`
-  (always false); `claude.source` (`runtime`, `cache`, or `unavailable`),
-  `claude.fetchedAt`, `claude.ageMs`, `claude.maxCacheAgeMs`, and resolved model
-  identity/name records. An unavailable Claude source leaves its native catalog
-  unchanged, rather than inventing alias mappings.
-- `claude-models-v1`: `{ fetchedAt, models }`, containing only sanitized CLI
-  model metadata. It contains no login, account, token, URL or bridge capability.
+- `catalog-discovery-v1`: `checkedAt` (epoch milliseconds) and each provider's
+  `source` (`backend` for OpenAI, `runtime` for Claude, or `memory`, `cache`
+  or `unavailable` for either), `fetchedAt`, `ageMs`, `fresh` and `maxCacheAgeMs`.
+  `openai.textFallback` is true only when `openai.wireModelIDs` comes from a
+  stale snapshot after a failed refresh. If Claude is unavailable, its native
+  catalog stays unchanged.
+- `openai-models-v1` and `claude-models-v1`: `{ key, fetchedAt, models }`.
+  Each snapshot contains a configuration digest, timestamp and model metadata.
 
 Read these through OpenCode's existing plugin-storage interface in the isolated
 profile being checked. Backend source means a successful local-proxy inventory
