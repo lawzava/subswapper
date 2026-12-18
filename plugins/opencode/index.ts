@@ -9,7 +9,7 @@ import type { Duplex } from "node:stream";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isPrivateGroup } from "./private-group.ts";
-import { claudeModels, discoverClaude, subscriptionModels } from "./catalog.ts";
+import { catalogRows, claudeModels, discoverClaude, subscriptionModels } from "./catalog.ts";
 
 const fail = (message: string) => new Error(`Subswapper: ${message}`);
 const placeholderLimit = 16 * 1024;
@@ -501,31 +501,85 @@ async function bridge(route: Awaited<ReturnType<typeof discover>>) {
   };
 }
 
+const freshMs = 5 * 60 * 1000, maxCacheAgeMs = 24 * 60 * 60 * 1000;
+type Snapshot = { key: string; fetchedAt: number; models: NonNullable<ReturnType<typeof catalogRows>> };
+const memory = new Map<string, Snapshot>();
+const flights = new Map<string, Promise<Snapshot | undefined>>();
+export function resetCatalogCache() { memory.clear(); flights.clear(); }
+
+function usable(snapshot: Snapshot | undefined, now: number) {
+  return snapshot && snapshot.fetchedAt <= now && now - snapshot.fetchedAt <= maxCacheAgeMs ? snapshot : undefined;
+}
+
+async function catalog(storage: Plugin.Context["storage"], route: Awaited<ReturnType<typeof discover>>,
+  provider: "openai" | "claude", probe: () => Promise<unknown>, executable?: string) {
+  const slot = `${provider}-models-v1`;
+  const key = createHash("sha256").update(JSON.stringify([slot, route.baseURL, route.placeholder, executable])).digest("base64url");
+  let snapshot = usable(memory.get(key), Date.now());
+  let source = "memory";
+  const fresh = () => snapshot && Date.now() - snapshot.fetchedAt < freshMs;
+  if (!fresh()) {
+    const stored = await storage.get(slot) as Partial<Snapshot> | null;
+    const now = Date.now();
+    snapshot = usable(memory.get(key), now); // A concurrent refresh may have finished during the read.
+    if (stored?.key === key && typeof stored.fetchedAt === "number" && stored.fetchedAt <= now &&
+        now - stored.fetchedAt <= maxCacheAgeMs && (!snapshot || stored.fetchedAt > snapshot.fetchedAt)) {
+      const models = catalogRows(provider, stored.models);
+      if (models) {
+        snapshot = { key, fetchedAt: stored.fetchedAt, models };
+        memory.set(key, snapshot);
+        source = "cache";
+      }
+    }
+  }
+  let fallback = false;
+  if (!fresh()) {
+    let flight = flights.get(key);
+    if (!flight) {
+      flight = probe().then(rows => {
+        const models = catalogRows(provider, rows);
+        if (!models) return;
+        const result = { key, fetchedAt: Date.now(), models };
+        memory.set(key, result);
+        return result;
+      }).catch(() => undefined).finally(() => flights.delete(key));
+      flights.set(key, flight);
+    }
+    const result = await flight;
+    if (result) {
+      snapshot = result;
+      source = provider === "openai" ? "backend" : "runtime";
+    } else fallback = true;
+  }
+  // A warm location can have its own storage. Preserve the original timestamp.
+  if (snapshot && !fallback && source !== "cache") await storage.set(slot, snapshot);
+  return (now: number) => {
+    const valid = usable(snapshot, now);
+    const ageMs = valid ? now - valid.fetchedAt : 0;
+    return { models: valid?.models ?? [], fallback, info: { source: valid ? source : "unavailable",
+      fetchedAt: valid?.fetchedAt ?? 0, ageMs, fresh: !!valid && ageMs < freshMs, maxCacheAgeMs } };
+  };
+}
+
 export default Plugin.define({
   id: "subswapper.codex",
   async setup(ctx) {
     const route = await discover(ctx.options);
     const transport = await bridge(route);
     try {
-      const [inventory, discoveredClaude] = await Promise.all([transport.inventory(), discoverClaude(process.env.OPENCODE_CLAUDE_PATH || "claude").catch(() => [])]);
+      const executable = process.env.OPENCODE_CLAUDE_PATH || "claude";
+      const [openaiResult, claudeResult] = await Promise.all([
+        catalog(ctx.storage, route, "openai", async () => (await transport.inventory() as { models?: unknown } | undefined)?.models),
+        catalog(ctx.storage, route, "claude", () => discoverClaude(executable), executable),
+      ]);
       const now = Date.now();
-      const maxCacheAge = 24 * 60 * 60 * 1000;
-      let claudeInventory: unknown[] = discoveredClaude;
-      let claudeSource = discoveredClaude.length ? "runtime" : "unavailable";
-      let claudeFetchedAt = discoveredClaude.length ? now : 0;
-      if (claudeInventory.length) await ctx.storage.set("claude-models-v1", { fetchedAt: now, models: discoveredClaude });
-      else {
-        const cached = await ctx.storage.get("claude-models-v1") as { fetchedAt?: unknown; models?: unknown } | null;
-        if (cached && typeof cached.fetchedAt === "number" && cached.fetchedAt <= now && now - cached.fetchedAt <= maxCacheAge && Array.isArray(cached.models)) {
-          claudeInventory = cached.models; claudeFetchedAt = cached.fetchedAt; claudeSource = "cache";
-        }
-      }
+      const inventory = openaiResult(now), { models: claudeInventory, info: claudeInfo } = claudeResult(now);
       const allowed = new Map(subscriptionModels(inventory, []).map(model => [model.id, model]));
+      const wireModelIDs = [...allowed.values()].filter(model => model.type !== "image").map(model => model.modelID);
       await ctx.storage.set("catalog-discovery-v1", {
         checkedAt: now,
-        openai: { source: inventory !== null && typeof inventory === "object" && "models" in inventory && Array.isArray(inventory.models) ? "backend" : "unavailable",
-          fetchedAt: now, wireModelIDs: [...allowed.values()].filter(model => model.type !== "image").map(model => model.modelID), textFallback: false },
-        claude: { source: claudeSource, fetchedAt: claudeFetchedAt, ageMs: claudeFetchedAt ? now - claudeFetchedAt : 0, maxCacheAgeMs: maxCacheAge,
+        openai: { ...inventory.info, wireModelIDs, textFallback: inventory.fallback && wireModelIDs.length > 0 },
+        claude: { ...claudeInfo,
           models: claudeModels(claudeInventory, []).map(model => ({ id: model.id, modelID: model.modelID, name: model.name })) },
       });
       await ctx.provider.transform(editor => {
