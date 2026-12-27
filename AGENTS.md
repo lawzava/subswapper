@@ -29,8 +29,10 @@ go run ./internal/tools/check -list       # menu and prerequisites
 
 The full tier follows CI's OS split; Linux runs the extra lint, vulnerability,
 Windows build and plugin checks. Install plugin dependencies with
-`npm ci --no-audit --no-fund` in `paseo-plugin/` first. Missing optional tools
-print `SKIPPED`; `-ci` makes skips fail. Report skips, not a blanket pass.
+`npm ci --no-audit --no-fund` in `paseo-plugin/` and
+`npm ci --ignore-scripts --no-audit --no-fund` in `plugins/opencode/` first.
+Missing optional tools print `SKIPPED`; `-ci` makes skips fail. Report skips,
+not a blanket pass.
 For focused checks that do not fit a tier, keep the gate's flags, for example
 `go test -race -count=1 ./internal/subswapper -run TestName`.
 Add regression tests for behavior changes. Keep dependencies minimal; avoid new ones.
