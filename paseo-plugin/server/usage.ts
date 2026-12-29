@@ -35,8 +35,7 @@ const windowNames = [
   { id: "fable_weekly", label: "Fable weekly", shortLabel: "Fable", summary: false },
 ] as const;
 
-// Matches toneFromUsedPct in @getpaseo/plugin/server/usage, which a Paseo
-// 0.10 daemon cannot import.
+// Matches toneFromUsedPct in @getpaseo/plugin/server/usage.
 function tone(usedPct: number): UsageWindow["tone"] {
   if (usedPct > 90) {
     return "danger";
