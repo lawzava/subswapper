@@ -157,7 +157,7 @@ builtin Codex card from reporting the proxy placeholder as a rejected login.
 Turn on **Settings → Plugins → Enable plugins** on the daemon, then:
 
 ```sh
-paseo plugin install lawzava/subswapper:paseo-plugin
+paseo plugin add git:lawzava/subswapper:paseo-plugin
 ```
 
 Point Paseo's providers at `subswapper claude` and `subswapper codex` (or

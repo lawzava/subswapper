@@ -56,7 +56,10 @@ plugin added, then reload the affected sessions.
 - Usage cards and sidebar bars show the account each service's proxy uses.
 
 The plugin runs `subswapper status -json` once a minute for the workspace
-header. Switching accounts, adding accounts and connecting Codex run
+header. The **Subscriptions** screen refreshes every minute while open.
+Usage cards share a 15-second cache of status results.
+
+Switching accounts, adding accounts and connecting Codex run
 `subswapper switch`, `subswapper add` and `subswapper launch-config`
 respectively on the daemon host.
 
