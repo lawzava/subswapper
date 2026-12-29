@@ -1,7 +1,9 @@
 {
   "id": "subswapper",
-  "description": "Subscription usage and account switching for Claude Code and Codex through subswapper",
+  "name": "Subswapper",
+  "description": "Check Claude and ChatGPT subscription usage, add accounts and switch between them without restarting Paseo sessions.",
+  "media": ["screenshots/subscriptions.png"],
   "requirements": {
-    "paseo": ">=0.10.0"
+    "paseo": ">=0.11.0"
   }
 }

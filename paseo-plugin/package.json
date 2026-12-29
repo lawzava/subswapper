@@ -1,8 +1,16 @@
 {
   "name": "subswapper",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lawzava/subswapper.git",
+    "directory": "paseo-plugin"
+  },
   "files": [
+    "OVERVIEW.md",
+    "screenshots/",
     "paseo-plugin.json",
     "index.client.ts",
     "index.client.tsx",
